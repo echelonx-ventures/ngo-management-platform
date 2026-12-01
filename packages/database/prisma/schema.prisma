@@ -1290,6 +1290,10 @@ enum PaymentStatus {
 
 enum PaymentProviderCode {
   RAZORPAY
+  STRIPE
+  PAYU
+  BILLDESK
+  CCAVENUE
   OFFLINE
   MOCK
 }

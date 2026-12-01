@@ -3,12 +3,27 @@ import { api, Badge, del, Dialog, Empty, Feedback, Field, Loading, Notice, Pager
 import { formatMinor } from '@vashundhara-foundation/shared';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { createContext, ReactNode, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, ReactNode, useCallback, useContext, useEffect, useId, useState } from 'react';
 
 type User = { email: string; isSystemAdmin: boolean; mfaEnabled: boolean } | null;
 const C = createContext<{ user: User; reload: () => Promise<void> }>({ user: null, reload: async () => undefined });
 const vals = (f: HTMLFormElement) => Object.fromEntries(new FormData(f).entries()) as Record<string, string>;
 const when = (v: string | null) => (v ? new Date(v).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '-');
+
+function TextField({ label, hint, error, required, ...p }: { label: string; hint?: string; error?: string; required?: boolean } & React.InputHTMLAttributes<HTMLInputElement>) {
+  const id = useId();
+  const note = error ?? hint;
+  return (
+    <div className="field">
+      <label htmlFor={id}>{label}{required && <span aria-hidden="true" className="text-danger"> *</span>}</label>
+      <input {...p} id={id} required={required} aria-describedby={note ? `${id}-n` : undefined} aria-invalid={error ? true : undefined} />
+      {note && <p id={`${id}-n`} className={error ? 'field-error' : 'field-hint'}>{note}</p>}
+    </div>
+  );
+}
+function Check({ label, hint, ...p }: { label: string; hint?: string } & React.InputHTMLAttributes<HTMLInputElement>) {
+  return <label className="check"><input type="checkbox" {...p} /><span>{label}{hint && <span className="field-hint block">{hint}</span>}</span></label>;
+}
 
 export function Console({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User>(null);
@@ -68,6 +83,9 @@ export function Tenants() {
       <Feedback action={a} /><dl className="mb-4 grid gap-1">{Object.entries(edit.complianceProfile ?? {}).filter(([k, v]) => v && !/^(id|tenantId|createdAt|updatedAt)$/.test(k)).map(([k, v]) => <div key={k}><dt className="inline font-semibold">{k}: </dt><dd className="inline">{typeof v === 'object' ? Object.values(v as object).join(', ') : String(v)}</dd></div>)}</dl>
       <form onSubmit={(e) => { e.preventDefault(); const v = vals(e.currentTarget); void a.run(async () => { await put(`platform/tenants/${edit.id}`, { status: v.status, primaryDomain: v.primaryDomain || null }); setEdit(null); await l.reload(); }, 'Saved'); }}><Field label="Status">{(p) => <select {...p} name="status" defaultValue={edit.status}>{['PENDING_SETUP', 'ACTIVE', 'SUSPENDED', 'ARCHIVED'].map((s) => <option key={s}>{s}</option>)}</select>}</Field><Field label="Own domain" hint="Point its DNS here and add a certificate first">{(p) => <input {...p} name="primaryDomain" defaultValue={edit.primaryDomain ?? ''} />}</Field><button className="btn btn-primary" disabled={a.busy}>Save</button></form>
       {edit.complianceProfile?.fcraNo && <form className="mt-6" onSubmit={(e) => { e.preventDefault(); const v = vals(e.currentTarget); void a.run(async () => { await put(`platform/tenants/${edit.id}/fcra`, { verified: !edit.complianceProfile.fcraVerifiedAt, note: v.note }); setEdit(null); await l.reload(); }, 'Saved'); }}><Field label="How was FCRA checked?" required>{(p) => <input {...p} name="note" minLength={5} />}</Field><button className="btn btn-outline" disabled={a.busy}>{edit.complianceProfile.fcraVerifiedAt ? 'Withdraw FCRA approval' : 'Approve FCRA'}</button></form>}
+      <section className="mt-6"><h2 className="mb-2 text-lg font-semibold">Payment gateway</h2>
+        <PaymentAccounts tenantId={edit.id} />
+      </section>
     </>}</Dialog></>;
 }
 export function Users() {
@@ -121,4 +139,35 @@ function Templates({ ngos }: { ngos: any[] }) {
     {data?.items.length ? <Table caption="Templates" rows={data.items} columns={[{ key: 'name', label: 'Name' }, { key: 'description', label: 'About' }, { key: 'isDefault', label: 'Given to new NGOs' }]} actions={(t) => <span className="inline-flex flex-wrap gap-1"><button className="btn btn-outline btn-sm" onClick={() => { setRes(null); setUse(t); }}>Give to NGOs</button><button className="btn btn-outline btn-sm" disabled={a.busy} onClick={() => a.run(async () => { await put(`platform/structure/templates/${t.id}`, { isDefault: !t.isDefault }); await reload(); }, 'Saved')}>{t.isDefault ? 'Stop giving to new NGOs' : 'Give to new NGOs'}</button><button className="btn btn-danger btn-sm" disabled={a.busy} onClick={() => window.confirm('Delete this template? NGOs that already have it keep their structure.') && a.run(async () => { await del(`platform/structure/templates/${t.id}`); await reload(); }, 'Deleted')}>Delete</button></span>} /> : <Empty>No templates yet. Build the structure of one NGO, publish it, then copy it here.</Empty>}
     <Dialog title="New template" open={add} onClose={() => setAdd(false)}><form onSubmit={(e) => { e.preventDefault(); const v = vals(e.currentTarget); void a.run(async () => { await post('platform/structure/templates', { name: v.name, description: v.description || undefined, fromTenantId: v.from }); setAdd(false); await reload(); }, 'Saved'); }}><Feedback action={a} /><Field label="Name" required>{(p) => <input {...p} name="name" maxLength={80} />}</Field><Field label="About">{(p) => <input {...p} name="description" maxLength={500} />}</Field><Field label="Copy the live structure of" required>{(p) => <select {...p} name="from">{ngos.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select>}</Field><button className="btn btn-primary" disabled={a.busy}>Save</button></form></Dialog>
     <Dialog title={`Give to NGOs: ${use?.name ?? ''}`} open={Boolean(use)} onClose={() => setUse(null)}>{use && (res ? <ul className="grid gap-2">{res.map((r) => <li key={r.id} className="card"><strong>{r.name}</strong> <Badge value={r.status} />{r.message && <p>{r.message}</p>}{r.skipped?.length > 0 && <p className="text-muted">Already there, left alone: {r.skipped.join(', ')}</p>}</li>)}</ul> : <form onSubmit={(e) => { e.preventDefault(); const f = new FormData(e.currentTarget); const ids = f.getAll('id'); void a.run(async () => setRes((await post(`platform/structure/templates/${use.id}/apply`, { tenantIds: f.get('all') === 'on' ? 'ALL' : ids, publish: f.get('publish') === 'on' })).results)); }}><Feedback action={a} /><label className="check"><input type="checkbox" name="all" /><span>Every NGO</span></label><fieldset className="mb-4"><legend className="font-semibold">Or choose</legend>{ngos.map((t) => <label key={t.id} className="flex items-center gap-2"><input type="checkbox" name="id" value={t.id} />{t.name}</label>)}</fieldset><label className="check"><input type="checkbox" name="publish" /><span>Publish straight away<span className="field-hint block">Otherwise it waits in the draft of each NGO. Nothing an NGO already has is overwritten.</span></span></label><button className="btn btn-primary" disabled={a.busy}>Give to NGOs</button></form>)}</Dialog></section>;
+}
+
+function PaymentAccounts({ tenantId }: { tenantId: string }) {
+  const { data, reload } = useApi(`platform/tenants/${tenantId}/payment-accounts`);
+  const a = useAction();
+  const [add, setAdd] = useState(false);
+  const [edit, setEdit] = useState<any>(null);
+  return <section>
+    {data && data.items.length ? <Table caption="Payment accounts" rows={data.items} columns={[{ key: 'provider', label: 'Gateway' }, { key: 'fund', label: 'Fund' }, { key: 'keyId', label: 'Key ID' }, { key: 'isActive', label: 'Status', render: (x) => <Badge value={x.isActive ? 'active' : 'inactive'} />}]} actions={(x) => <span className="inline-flex gap-1"><button className="btn btn-outline btn-sm" onClick={() => setEdit(x)}>Edit</button><button className="btn btn-danger btn-sm" disabled={a.busy} onClick={() => window.confirm('Delete this payment account?') && a.run(async () => { await del(`platform/tenants/${tenantId}/payment-accounts/${x.id}`); await reload(); }, 'Deleted')}>Delete</button></span>} /> : <Empty>No payment accounts configured.</Empty>}
+    <button className="btn btn-outline mt-3" onClick={() => setAdd(true)}>Add payment account</button>
+    <Dialog title="Add payment account" open={add} onClose={() => setAdd(false)}>
+      <PaymentAccountForm tenantId={tenantId} onDone={() => { setAdd(false); void reload(); }} />
+    </Dialog>
+    <Dialog title="Edit payment account" open={Boolean(edit)} onClose={() => setEdit(null)}>
+      {edit && <PaymentAccountForm tenantId={tenantId} initial={edit} onDone={() => { setEdit(null); void reload(); }} />}
+    </Dialog>
+  </section>;
+}
+
+function PaymentAccountForm({ tenantId, initial, onDone }: { tenantId: string; initial?: any; onDone: () => void }) {
+  const a = useAction();
+  return <form onSubmit={(e) => { e.preventDefault(); const v = vals(e.currentTarget); void a.run(async () => { await post(`platform/tenants/${tenantId}/payment-accounts`, { provider: v.provider, fund: v.fund, keyId: v.keyId, keySecret: v.keySecret, webhookSecret: v.webhookSecret, isActive: v.isActive === 'on' }); onDone(); }, 'Saved'); }}>
+    <Feedback action={a} />
+    <Field label="Gateway">{(p) => <select {...p} name="provider" defaultValue={initial?.provider ?? 'RAZORPAY'}><option value="RAZORPAY">Razorpay</option><option value="STRIPE">Stripe</option><option value="PAYU">PayU</option><option value="BILLDESK">BillDesk</option><option value="CCAVENUE">CCAvenue</option></select>}</Field>
+    <Field label="Account for">{(p) => <select {...p} name="fund" defaultValue={initial?.fund ?? 'DOMESTIC'}><option value="DOMESTIC">Donations from Indian citizens</option><option value="FCRA">Foreign donations (FCRA account)</option></select>}</Field>
+    <TextField name="keyId" label="Key ID" required autoComplete="off" defaultValue={initial?.keyId ?? ''} />
+    <TextField name="keySecret" type="password" label="Key secret" required autoComplete="new-password" defaultValue={initial?.keySecret ?? ''} />
+    <TextField name="webhookSecret" type="password" label="Webhook secret" required autoComplete="new-password" defaultValue={initial?.webhookSecret ?? ''} />
+    <Check name="isActive" label="Use this account" defaultChecked={initial?.isActive ?? true} />
+    <button className="btn btn-primary" disabled={a.busy}>{initial ? 'Save' : 'Add'}</button>
+  </form>;
 }
