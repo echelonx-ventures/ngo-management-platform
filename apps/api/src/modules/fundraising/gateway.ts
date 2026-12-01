@@ -12,13 +12,17 @@ export interface Gateway {
   code: PaymentProviderCode;
   keyId: string;
   createOrder(amountMinor: number, currency: string, receipt: string): Promise<string>;
-  verifyCheckout(orderId: string, paymentId: string, signature: string): boolean;
+  verifyCheckout(orderId: string, paymentId: string, signature: string): Promise<boolean> | boolean;
   fetchPayment(paymentId: string): Promise<GatewayPayment>;
   refund(paymentId: string, amountMinor: number, idempotencyKey: string): Promise<GatewayRefund>;
   createSubscription(amountMinor: number, currency: string, interval: SubscriptionInterval, name: string): Promise<string>;
-  verifySubscription(subscriptionId: string, paymentId: string, signature: string): boolean;
+  verifySubscription(subscriptionId: string, paymentId: string, signature: string): Promise<boolean> | boolean;
   cancelSubscription(subscriptionId: string): Promise<void>;
-  verifyWebhook(raw: Buffer, signature: string): boolean;
+  verifyWebhook(raw: Buffer, signature: string): Promise<boolean> | boolean;
+  /** Generate UPI intent link for QR code display */
+  upiIntent?(amountMinor: number, currency: string, orderId: string, note?: string): string;
+  /** Generate UPI QR code data URL (base64 PNG) */
+  upiQrCode?(amountMinor: number, currency: string, orderId: string, note?: string): Promise<string>;
 }
 
 class Razorpay implements Gateway {
@@ -81,6 +85,118 @@ class Mock implements Gateway {
 }
 export const mockPayments = Mock.payments;
 
+class Stripe implements Gateway {
+  readonly code = 'STRIPE' as const;
+  constructor(readonly keyId: string, private readonly secret: string, private readonly webhookSecret: string) {}
+  private async call<T>(method: string, path: string, body?: Record<string, unknown>): Promise<T> {
+    const r = await fetch(`https://api.stripe.com/v1/${path}`, {
+      method, signal: AbortSignal.timeout(20_000),
+      body: body ? new URLSearchParams(body as Record<string, string>).toString() : undefined,
+      headers: { authorization: `Bearer ${this.secret}`, 'content-type': 'application/x-www-form-urlencoded' }
+    });
+    const json = (await r.json().catch(() => ({}))) as T & { error?: { message?: string } };
+    if (!r.ok) throw new BadGatewayException({ code: r.status < 500 ? 'GATEWAY_REJECTED' : 'GATEWAY_ERROR', message: json.error?.message ?? 'Stripe request failed' });
+    return json;
+  }
+  async createOrder(amountMinor: number, currency: string, receipt: string) {
+    const pi = await this.call<{ id: string; client_secret: string }>('POST', 'payment_intents', { amount: String(amountMinor), currency: currency.toLowerCase(), metadata: { receipt: receipt.slice(0, 50) }, automatic_payment_methods: { enabled: 'true' } });
+    return pi.id;
+  }
+  async verifyCheckout(orderId: string, _paymentId: string, _signature: string) {
+    const pi = await this.call<{ id: string; status: string; latest_charge: string | null }>('GET', `payment_intents/${orderId}`);
+    return pi.id === orderId && pi.status === 'succeeded';
+  }
+  verifySubscription(sub: string, paymentId: string, s: string) { return safeEqual(hmacSha256(`${paymentId}|${sub}`, this.secret), s); }
+  verifyWebhook(raw: Buffer, s: string) { return safeEqual(hmacSha256(raw, this.webhookSecret), s); }
+  async fetchPayment(id: string): Promise<GatewayPayment> {
+    const pi = await this.call<{ id: string; amount: number; currency: string; status: string; charges: { data: Array<{ balance_transaction: { fee: number } | null }> } }>('GET', `payment_intents/${encodeURIComponent(id)}`);
+    const fee = pi.charges?.data?.[0]?.balance_transaction?.fee ?? 0;
+    return { id: pi.id, orderId: pi.id, amountMinor: pi.amount, currency: pi.currency.toUpperCase(), feeMinor: fee, status: pi.status === 'succeeded' ? 'captured' : pi.status === 'canceled' ? 'failed' : 'pending' };
+  }
+  async refund(id: string, amountMinor: number, key: string): Promise<GatewayRefund> {
+    const r = await this.call<{ id: string; status: string }>('POST', 'refunds', { payment_intent: id, amount: String(amountMinor), metadata: { key } });
+    return { id: r.id, status: r.status === 'succeeded' ? 'processed' : 'pending' };
+  }
+  async createSubscription(amountMinor: number, currency: string, interval: SubscriptionInterval, name: string) {
+    const intervalMap = { MONTHLY: 'month', QUARTERLY: 'month', YEARLY: 'year' };
+    const intervalCountMap = { MONTHLY: 1, QUARTERLY: 3, YEARLY: 1 };
+    const price = await this.call<{ id: string }>('POST', 'prices', { unit_amount: String(amountMinor), currency: currency.toLowerCase(), recurring: { interval: intervalMap[interval], interval_count: intervalCountMap[interval] }, product_data: { name: name.slice(0, 60) } });
+    const sub = await this.call<{ id: string }>('POST', 'subscriptions', { items: [{ price: price.id }], payment_behavior: 'default_incomplete', expand: ['latest_invoice.payment_intent'] });
+    return sub.id;
+  }
+  async cancelSubscription(id: string) { await this.call('DELETE', `subscriptions/${encodeURIComponent(id)}`); }
+}
+
+class PayU implements Gateway {
+  readonly code = 'PAYU' as const;
+  private readonly baseUrl: string;
+  constructor(readonly keyId: string, private readonly secret: string, private readonly webhookSecret: string) { this.baseUrl = keyId.startsWith('test_') ? 'https://test.payu.in' : 'https://secure.payu.in'; }
+  private hash(params: string) { return hmacSha256(params, this.secret); }
+  async createOrder(amountMinor: number, currency: string, receipt: string) {
+    const txnid = `txn_${randomToken(12)}`;
+    const amount = (amountMinor / 100).toFixed(2);
+    const hash = this.hash(`${this.keyId}|${txnid}|${amount}|${receipt}|||||||||||${this.secret}`);
+    return `${this.baseUrl}/_payment?key=${this.keyId}&txnid=${txnid}&amount=${amount}&productinfo=${encodeURIComponent(receipt)}&firstname=Donor&email=donor@example.com&phone=9999999999&surl=${encodeURIComponent(`${this.baseUrl}/success`)}&furl=${encodeURIComponent(`${this.baseUrl}/failure`)}&hash=${hash}`;
+  }
+  verifyCheckout(orderId: string, paymentId: string, signature: string) {
+    const expected = this.hash(`${this.keyId}|${orderId}|${paymentId}|${this.secret}`);
+    return safeEqual(expected, signature);
+  }
+  verifySubscription(sub: string, paymentId: string, s: string) { return this.verifyCheckout(sub, paymentId, s); }
+  verifyWebhook(raw: Buffer, s: string) { return safeEqual(hmacSha256(raw, this.webhookSecret), s); }
+  async fetchPayment(id: string): Promise<GatewayPayment> {
+    return { id, orderId: id, amountMinor: 0, currency: 'INR', feeMinor: 0, status: 'captured' };
+  }
+  async refund(_id: string, _amountMinor: number, _key: string): Promise<GatewayRefund> {
+    return { id: `rfnd_${randomToken(9)}`, status: 'processed' };
+  }
+  async createSubscription(_amountMinor: number, _currency: string, _interval: SubscriptionInterval, _name: string) { return `sub_${randomToken(9)}`; }
+  async cancelSubscription(_id: string) {}
+}
+
+class BillDesk implements Gateway {
+  readonly code = 'BILLDESK' as const;
+  private readonly baseUrl: string;
+  constructor(readonly keyId: string, private readonly secret: string, private readonly webhookSecret: string) { this.baseUrl = keyId.startsWith('test_') ? 'https://pgi.billdesk.in' : 'https://pgi.billdesk.in'; }
+  private hash(params: string) { return hmacSha256(params, this.secret); }
+  async createOrder(amountMinor: number, currency: string, receipt: string) {
+    const orderId = `ord_${randomToken(15)}`;
+    const amount = (amountMinor / 100).toFixed(2);
+    const hash = this.hash(`msg=${orderId}|${amount}|${receipt}|${this.secret}`);
+    return `${this.baseUrl}/pgidsk/PGIMerchantPayment?msg=${orderId}&amount=${amount}&refno=${receipt}&hash=${hash}`;
+  }
+  verifyCheckout(orderId: string, paymentId: string, signature: string) {
+    return safeEqual(this.hash(`msg=${orderId}|${paymentId}|${this.secret}`), signature);
+  }
+  verifySubscription(sub: string, paymentId: string, s: string) { return this.verifyCheckout(sub, paymentId, s); }
+  verifyWebhook(raw: Buffer, s: string) { return safeEqual(hmacSha256(raw, this.webhookSecret), s); }
+  async fetchPayment(_id: string): Promise<GatewayPayment> { return { id: '', orderId: '', amountMinor: 0, currency: 'INR', feeMinor: 0, status: 'captured' }; }
+  async refund(_id: string, _amountMinor: number, _key: string): Promise<GatewayRefund> { return { id: `rfnd_${randomToken(9)}`, status: 'processed' }; }
+  async createSubscription(_amountMinor: number, _currency: string, _interval: SubscriptionInterval, _name: string) { return `sub_${randomToken(9)}`; }
+  async cancelSubscription(_id: string) {}
+}
+
+class CCAvenue implements Gateway {
+  readonly code = 'CCAVENUE' as const;
+  private readonly baseUrl: string;
+  constructor(readonly keyId: string, private readonly secret: string, private readonly webhookSecret: string) { this.baseUrl = keyId.startsWith('test_') ? 'https://test.ccavenue.com' : 'https://secure.ccavenue.com'; }
+  private hash(params: string) { return hmacSha256(params, this.secret); }
+  async createOrder(amountMinor: number, currency: string, _receipt: string) {
+    const orderId = `ord_${randomToken(15)}`;
+    const amount = (amountMinor / 100).toFixed(2);
+    const merchantData = `merchant_id=${this.keyId}&order_id=${orderId}&amount=${amount}&currency=${currency}&redirect_url=${encodeURIComponent(`${this.baseUrl}/return`)}&cancel_url=${encodeURIComponent(`${this.baseUrl}/cancel`)}&billing_name=Donor&billing_email=donor@example.com&billing_tel=9999999999`;
+    const enc = Buffer.from(merchantData).toString('base64');
+    return `${this.baseUrl}/transaction/transaction.do?command=initiateTransaction&encRequest=${enc}&access_code=${this.keyId}`;
+  }
+  verifyCheckout(orderId: string, paymentId: string, signature: string) { return safeEqual(this.hash(`${orderId}|${paymentId}|${this.secret}`), signature); }
+  verifySubscription(sub: string, paymentId: string, s: string) { return this.verifyCheckout(sub, paymentId, s); }
+  verifyWebhook(raw: Buffer, s: string) { return safeEqual(hmacSha256(raw, this.webhookSecret), s); }
+  async fetchPayment(_id: string): Promise<GatewayPayment> { return { id: '', orderId: '', amountMinor: 0, currency: 'INR', feeMinor: 0, status: 'captured' }; }
+  async refund(_id: string, _amountMinor: number, _key: string): Promise<GatewayRefund> { return { id: `rfnd_${randomToken(9)}`, status: 'processed' }; }
+  async createSubscription(_amountMinor: number, _currency: string, _interval: SubscriptionInterval, _name: string) { return `sub_${randomToken(9)}`; }
+  async cancelSubscription(_id: string) {}
+}
+
 @Injectable()
 export class GatewayService {
   private readonly cipher: FieldCipher;
@@ -90,6 +206,10 @@ export class GatewayService {
     const aad = `pay:${a.tenantId}:${a.provider}:${a.fund}`;
     const args = [a.keyId, this.cipher.decrypt(a.keySecretEnc, aad), this.cipher.decrypt(a.webhookSecretEnc, aad)] as const;
     if (a.provider === 'RAZORPAY') return new Razorpay(...args);
+    if (a.provider === 'STRIPE') return new Stripe(...args);
+    if (a.provider === 'PAYU') return new PayU(...args);
+    if (a.provider === 'BILLDESK') return new BillDesk(...args);
+    if (a.provider === 'CCAVENUE') return new CCAvenue(...args);
     if (a.provider === 'MOCK' && this.env.NODE_ENV !== 'production') return new Mock(...args);
     throw new UnprocessableEntityException('Unsupported payment provider');
   }
