@@ -13,15 +13,15 @@ jobs:
     services:
       postgres:
         image: postgres:16-alpine
-        env: { POSTGRES_USER: vf, POSTGRES_PASSWORD: vf, POSTGRES_DB: vf_test }
+        env: { POSTGRES_USER: vf, POSTGRES_PASSWORD: ci-only, POSTGRES_DB: vf_test }
         ports: ['5432:5432']
         options: --health-cmd "pg_isready -U vf" --health-interval 5s --health-retries 10
       redis:
         image: redis:7-alpine
         ports: ['6379:6379']
     env:
-      DATABASE_URL: postgresql://vf:vf@localhost:5432/vf_test
-      TEST_DATABASE_URL: postgresql://vf:vf@localhost:5432/vf_test
+      DATABASE_URL: postgresql://vf:${{ secrets.CI_DB_PASSWORD || 'ci-only' }}@localhost:5432/vf_test
+      TEST_DATABASE_URL: postgresql://vf:${{ secrets.CI_DB_PASSWORD || 'ci-only' }}@localhost:5432/vf_test
       REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@v4
@@ -64,7 +64,7 @@ jobs:
           push: true
           tags: ${{ steps.name.outputs.image }}
           cache-from: type=gha,scope=${{ matrix.app }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }},ignore-error=true
   deploy:
     needs: images
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')

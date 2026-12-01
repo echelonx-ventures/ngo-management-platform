@@ -58,3 +58,11 @@ docker-compose.override.yml
 packages/database/src/generated/
 test-results/
 playwright-report/
+
+# Added by Euron Code
+.euron/cache/
+.euron/knowledge/
+.euron/security/
+.euron/settings.local.json
+.env.*
+!.env.example

@@ -8,6 +8,7 @@
     "start": "next start -p 3001",
     "lint": "eslint src --ext .ts,.tsx",
     "typecheck": "tsc --noEmit",
+    "test": "vitest run",
     "test:e2e": "playwright test"
   },
   "dependencies": {
@@ -15,26 +16,32 @@
     "@vashundhara-foundation/shared": "workspace:*",
     "@vashundhara-foundation/ui": "workspace:*",
     "autoprefixer": "^10.4.20",
+    "marked": "^16.0.0",
     "next": "15.5.29",
     "next-intl": "^4.4.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "marked": "^16.0.0",
     "sanitize-html": "^2.17.0"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.10.0",
     "@playwright/test": "^1.56.0",
+    "@testing-library/jest-dom": "^6.6.0",
+    "@testing-library/react": "^16.2.0",
     "@types/node": "^22.10.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
+    "@types/sanitize-html": "^2.16.0",
     "@typescript-eslint/eslint-plugin": "^8.0.0",
     "@typescript-eslint/parser": "^8.0.0",
+    "@vitejs/plugin-react": "^5.2.0",
     "eslint": "^8.57.0",
     "eslint-config-next": "15.5.29",
+    "jsdom": "^26.0.0",
     "postcss": "^8.5.33",
     "tailwindcss": "^3.4.17",
     "typescript": "~5.9.0",
-    "@types/sanitize-html": "^2.16.0"
+    "vite": "^8.4.0",
+    "vitest": "^3.2.0"
   }
 }

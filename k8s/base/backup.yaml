@@ -14,16 +14,22 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
-          volumes: [{ name: work, emptyDir: {} }]
+          securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+          volumes:
+            - { name: work, emptyDir: {} }
+            - { name: scripts, configMap: { name: backup-scripts } }
           initContainers:
             - name: dump
               image: postgres:16-alpine
-              command: [sh, -c, 'set -e; pg_dump --format=custom --no-owner "$DATABASE_URL" > /work/db.dump; pg_restore --list /work/db.dump > /dev/null']
+              command: [sh, /scripts/dump.sh]
               env: [{ name: DATABASE_URL, valueFrom: { secretKeyRef: { name: vf-backup-secrets, key: DATABASE_URL } } }]
-              volumeMounts: [{ name: work, mountPath: /work }]
+              securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+              volumeMounts: [{ name: work, mountPath: /work }, { name: scripts, mountPath: /scripts, readOnly: true }]
           containers:
             - name: upload
               image: amazon/aws-cli:2.22.0
-              command: [sh, -c, 'aws s3 cp /work/db.dump "s3://$BACKUP_BUCKET/db/$(date -u +%Y/%m/%d-%H%M).dump" --sse aws:kms --only-show-errors']
+              command: [sh, /scripts/upload.sh]
+              env: [{ name: HOME, value: /tmp }]
               envFrom: [{ secretRef: { name: vf-backup-secrets } }]
-              volumeMounts: [{ name: work, mountPath: /work }]
+              securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+              volumeMounts: [{ name: work, mountPath: /work }, { name: scripts, mountPath: /scripts, readOnly: true }]
